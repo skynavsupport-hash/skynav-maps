@@ -3,25 +3,32 @@
 
 Downloads the latest ECMWF IFS run (0.25°, free and open under CC BY 4.0: "Adapted from ECMWF IFS Forecast Data
 by ECMWF, licensed under CC BY 4.0, available at https://data.ecmwf.int/forecasts/"), keeps India, works out the
-lift top (ECMWF's free data has no boundary layer height), and writes 2° × 2° tiles as JSON plus an index:
+lift top (ECMWF's free data has no boundary layer height), and keeps it by day in 2° × 2° tiles plus an index:
 
-  out/index.json             which run, its times, the area and the fields
-  out/t/<lat>_<lon>.json     one tile: 9 × 9 points (0.25° apart, edges shared with the neighbours)
+  out/index.json                       the latest run, the days kept, the area and the fields
+  out/d/<YYYY-MM-DD>/<lat>_<lon>.json.gz   one tile for one day: 9 × 9 points (0.25° apart, edges shared with the
+                                       neighbours) every 3 h (00, 03 … 21 UTC)
+
+Each run fills the 3-hourly slots of the days it covers (the next 4 days), and a slot is replaced only by a forecast
+made closer to its time. So the days ahead are the latest forecast, and the days gone by keep the best one there was:
+an archive of the last ARCHIVE_DAYS days, for the replay of past flights. The output folder must hold the last
+publish (the workflow clones the "forecast" branch into it) for the archive to carry on.
 
 The SkyNav server answers the website's (and later the app's) forecast requests from these, in Open-Meteo's
-format, so pilots' browsers don't each ask Open-Meteo. Run by .github/workflows/forecast.yml twice a day.
+format, so pilots' browsers don't each ask Open-Meteo. Run by .github/workflows/forecast.yml four times a day.
 
   python build_forecast.py out/             the latest run from ECMWF
   python build_forecast.py out/ --grib a.grib2 b.grib2   from GRIB files already on disk (tests)
 """
-import json, math, os, sys, time, datetime
+import json, gzip, math, os, shutil, sys, time, datetime
 import numpy as np
 
 LAT0, LAT1, LON0, LON1 = 6, 38, 66, 98      # India and around (2° tiles: 16 × 16)
 TILE, D = 2, 0.25
 STEPS = list(range(0, 97, 3))               # 4 days, every 3 h (what the open data has up to 144 h)
-LEVELS = [925, 850, 700, 600, 500]          # pressure levels (hPa): temperatures for the lift top
-WIND_LEVELS = [925, 850, 700]               # winds and heights kept (what the Task Builder uses)
+LEVELS = [1000, 925, 850, 700, 600, 500]    # pressure levels (hPa): temperatures for the lift top
+WIND_LEVELS = [1000, 925, 850, 700, 600]    # winds and heights kept (the Task Builder and the replay's wind profile)
+ARCHIVE_DAYS = 30                           # days gone by that are kept
 SFC = ["10u", "10v", "2t", "2d", "lcc", "ssrd"]
 PL = ["u", "v", "gh", "t"]
 G = 9.80665
@@ -76,7 +83,8 @@ def download(tmp):
     run = c.latest(type="fc", step=STEPS[-1], param="2t")
     print("latest run", run, flush=True)
     files = []
-    for name, req in [("sfc", dict(param=SFC)), ("pl", dict(param=PL, levelist=LEVELS)), ("oro", dict(param=["z"], step=[0]))]:
+    for name, req in [("sfc", dict(param=SFC, levtype="sfc")), ("pl", dict(param=PL, levtype="pl", levelist=LEVELS)),
+                      ("oro", dict(param=["z"], levtype="sfc", step=[0]))]:
         target = os.path.join(tmp, name + ".grib2")
         r = dict(date=run.strftime("%Y%m%d"), time=run.hour, type="fc", stream="oper", step=STEPS, target=target)
         r.update(req)
@@ -156,42 +164,82 @@ def build(fields, out_dir):
         scale["u%d" % l] = scale["v%d" % l] = 10; scale["gh%d" % l] = 1
     arr = {k: np.stack(v) for k, v in out.items()}   # steps × lat × lon
 
-    os.makedirs(os.path.join(out_dir, "t"), exist_ok=True)
-    tiles = 0
+    run = datetime.datetime.fromtimestamp(t0, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+    day_of = lambda t: datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("%Y-%m-%d")
+    # which slot each step fills: (day, hour UTC, rank). Lower rank wins: the forecast made closest to the time, but
+    # never step 0 (its sunshine, a 3-hour mean, isn't there yet)
+    slots = [(day_of(t0 + s * 3600), (t0 // 3600 + s) % 24, s if s > 0 else 99) for s in steps]
+    days = sorted(set(d for d, _, _ in slots))
     per = int(TILE / D)
+    keys = sorted(arr.keys())
+    shutil.rmtree(os.path.join(out_dir, "t"), ignore_errors=True)     # the first layout (one file per tile, latest run only)
+    changed = 0
     for la in range(LAT0, LAT1, TILE):
         for lo in range(LON0, LON1, TILE):
             j0, i0 = int(round((la - LAT0) / D)), int(round((lo - LON0) / D))
-            sl = np.s_[:, j0:j0 + per + 1, i0:i0 + per + 1]
-            tile = {"v": 1, "t0": t0, "steps": steps, "lat0": la, "lon0": lo, "d": D, "n": per + 1,
-                    "el": [int(round(x)) for x in zg[j0:j0 + per + 1, i0:i0 + per + 1].ravel()],
-                    "f": {k: [None if not np.isfinite(x) else int(round(x * scale[k])) for x in a[sl].ravel()] for k, a in arr.items()},
-                    "scale": scale}
-            with open(os.path.join(out_dir, "t", "%d_%d.json" % (la, lo)), "w") as fh:
-                json.dump(tile, fh, separators=(",", ":"))
-            tiles += 1
-    index = {"v": 1, "t0": t0, "run": datetime.datetime.fromtimestamp(t0, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%MZ"),
-             "steps": steps, "d": D, "tile": TILE, "lat": [LAT0, LAT1], "lon": [LON0, LON1], "levels": WIND_LEVELS,
-             "made": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%MZ"),
+            sl = np.s_[j0:j0 + per + 1, i0:i0 + per + 1]
+            el = [int(round(x)) for x in zg[sl].ravel()]
+            for day in days:
+                path = os.path.join(out_dir, "d", day, "%d_%d.json.gz" % (la, lo))
+                tile = None
+                if os.path.exists(path):
+                    try:
+                        with gzip.open(path, "rt") as fh:
+                            tile = json.load(fh)
+                        if tile.get("v") != 2 or tile.get("n") != per + 1:
+                            tile = None
+                    except Exception:
+                        tile = None
+                if tile is None:
+                    tile = {"v": 2, "day": day, "lat0": la, "lon0": lo, "d": D, "n": per + 1, "el": el, "scale": scale, "h": {}}
+                upd = False
+                for k, (d, hr, rank) in enumerate(slots):
+                    if d != day:
+                        continue
+                    old = tile["h"].get(str(hr))
+                    if old is not None and old["rank"] < rank:
+                        continue
+                    tile["h"][str(hr)] = {"rank": rank, "run": run,
+                                          "f": {n: [None if not np.isfinite(x) else int(round(x * scale[n])) for x in arr[n][k][sl].ravel()] for n in keys}}
+                    upd = True
+                if upd:
+                    tile["el"], tile["scale"] = el, scale
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    with gzip.GzipFile(path, "wb", compresslevel=9, mtime=0) as fh:
+                        fh.write(json.dumps(tile, separators=(",", ":"), sort_keys=True).encode())
+                    changed += 1
+    # the days kept: the last ARCHIVE_DAYS and those ahead
+    oldest = day_of(t0 - ARCHIVE_DAYS * 86400)
+    ddir = os.path.join(out_dir, "d")
+    kept = []
+    for d in sorted(os.listdir(ddir)):
+        if d < oldest:
+            shutil.rmtree(os.path.join(ddir, d))
+        else:
+            kept.append(d)
+    last = t0 + steps[-1] * 3600
+    index = {"v": 2, "t0": t0, "run": run, "last": last, "days": kept, "d": D, "tile": TILE, "lat": [LAT0, LAT1], "lon": [LON0, LON1],
+             "levels": WIND_LEVELS, "made": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%MZ"),
              "source": "Adapted from ECMWF IFS Forecast Data by ECMWF, licensed under CC BY 4.0 (https://data.ecmwf.int/forecasts/)",
-             "fields": sorted(arr.keys())}
+             "fields": keys}
     with open(os.path.join(out_dir, "index.json"), "w") as fh:
         json.dump(index, fh, separators=(",", ":"))
-    print("wrote", tiles, "tiles for run", index["run"], "steps", steps[0], "…", steps[-1], flush=True)
-
+    print("run", run, "steps", steps[0], "…", steps[-1], "·", changed, "day tiles written ·", len(kept), "days kept", flush=True)
 
 if __name__ == "__main__":
     out_dir = sys.argv[1] if len(sys.argv) > 1 else "out"
     lats, lons = grid_axes()
+    tmp = None
     if "--grib" in sys.argv:
         paths = sys.argv[sys.argv.index("--grib") + 1:]
     else:
-        tmp = os.path.join(out_dir, "_grib"); os.makedirs(tmp, exist_ok=True)
+        import tempfile
+        tmp = tempfile.mkdtemp(prefix="grib")          # outside the output folder: never published
         paths = download(tmp)
     fields = read_gribs(paths, lats, lons)
+    os.makedirs(out_dir, exist_ok=True)
     build(fields, out_dir)
-    if "--grib" not in sys.argv:
-        for p in paths:
-            os.remove(p)
-        os.rmdir(os.path.join(out_dir, "_grib"))
+    if tmp:
+        shutil.rmtree(tmp, ignore_errors=True)
+
 
