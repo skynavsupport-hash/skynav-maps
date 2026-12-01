@@ -1,6 +1,6 @@
-# SkyNav forecast tiles: twice a day, after ECMWF publishes its 00z and 12z runs, download India from ECMWF's free
-# open data, make the tiles (forecast/build_forecast.py) and publish them on the "forecast" branch of this repository
-# (replaced every time: only the latest run is kept). The SkyNav server reads them from there.
+# SkyNav forecast tiles: four times a day, after ECMWF publishes each run, download India from ECMWF's free open data,
+# add it to the tiles kept by day (forecast/build_forecast.py: the next 4 days and the last 30) and publish them on the
+# "forecast" branch of this repository (one commit, replacing the last). The SkyNav server reads them from there.
 #
 # Put this file in the skynav-maps repository as .github/workflows/forecast.yml, and build_forecast.py as
 # forecast/build_forecast.py. Settings → Actions → General → Workflow permissions: "Read and write permissions".
@@ -27,13 +27,15 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install eccodes ecmwf-opendata numpy
+      - name: The forecast kept so far (the last publish of the forecast branch)
+        run: git clone -q --depth 1 --branch forecast "https://github.com/${{ github.repository }}.git" out || mkdir -p out
       - run: python forecast/build_forecast.py out
-      - name: Publish on the forecast branch (one commit, replacing the last one)
+      - name: Publish on the forecast branch (one commit, replacing the last one; only the changed files are sent)
         run: |
           cd out
-          git init -q -b forecast
+          [ -d .git ] || git init -q -b forecast
           git config user.name "SkyNav forecast"
           git config user.email "skynav.support@gmail.com"
           git add -A
-          git commit -q -m "Forecast $(python -c 'import json;print(json.load(open("index.json"))["run"])')"
-          git push -q -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" forecast
+          c=$(git commit-tree "$(git write-tree)" -m "Forecast $(python -c 'import json;print(json.load(open("index.json"))["run"])')")
+          git push -q -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" "$c:refs/heads/forecast"
