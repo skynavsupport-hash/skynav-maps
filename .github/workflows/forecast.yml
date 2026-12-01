@@ -7,8 +7,10 @@
 name: forecast
 on:
   schedule:
-    - cron: "40 8 * * *"    # 00z run (open data out about 07:00–08:00 UTC)
-    - cron: "40 20 * * *"   # 12z run
+    - cron: "40 2 * * *"    # 18z run  (08:10 IST)
+    - cron: "40 8 * * *"    # 00z run  (14:10 IST)
+    - cron: "40 14 * * *"   # 06z run  (20:10 IST)
+    - cron: "40 20 * * *"   # 12z run  (02:10 IST)
   workflow_dispatch: {}     # "Run workflow" button, for a run by hand
 permissions:
   contents: write
