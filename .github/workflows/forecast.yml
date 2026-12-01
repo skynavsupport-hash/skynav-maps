@@ -1,0 +1,37 @@
+# SkyNav forecast tiles: twice a day, after ECMWF publishes its 00z and 12z runs, download India from ECMWF's free
+# open data, make the tiles (forecast/build_forecast.py) and publish them on the "forecast" branch of this repository
+# (replaced every time: only the latest run is kept). The SkyNav server reads them from there.
+#
+# Put this file in the skynav-maps repository as .github/workflows/forecast.yml, and build_forecast.py as
+# forecast/build_forecast.py. Settings → Actions → General → Workflow permissions: "Read and write permissions".
+name: forecast
+on:
+  schedule:
+    - cron: "40 8 * * *"    # 00z run (open data out about 07:00–08:00 UTC)
+    - cron: "40 20 * * *"   # 12z run
+  workflow_dispatch: {}     # "Run workflow" button, for a run by hand
+permissions:
+  contents: write
+concurrency:
+  group: forecast
+  cancel-in-progress: false
+jobs:
+  tiles:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install eccodes ecmwf-opendata numpy
+      - run: python forecast/build_forecast.py out
+      - name: Publish on the forecast branch (one commit, replacing the last one)
+        run: |
+          cd out
+          git init -q -b forecast
+          git config user.name "SkyNav forecast"
+          git config user.email "skynav.support@gmail.com"
+          git add -A
+          git commit -q -m "Forecast $(python -c 'import json;print(json.load(open("index.json"))["run"])')"
+          git push -q -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" forecast
